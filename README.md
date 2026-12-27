@@ -142,8 +142,9 @@ cd /Users/mori/XCODE/GeoStockWatcher && ./install.sh
 4. `<title>` に対象機種名が入っている（別ページへの転送でないこと）
 
 どれか一つでも欠ければ「判定不能」として扱い、通知は送りません。
-判定不能や取得失敗が **6 回連続**続いた場合だけ、「監視が止まっている可能性」という
-警告通知を送ります。サイト改修で静かに壊れて見逃す事故を防ぐためです。
+判定不能や取得失敗が **6 回連続かつ 10 分**続いた場合だけ、「ゲオモバイルのサイトが開けません」
+（読み取れないときは「ページを読み取れません」）を 1 通送り、直って 5 分続けて読めたら
+「また開けます」を 1 通送ります。サイト改修で静かに壊れて見逃す事故を防ぐためです。
 
 ### アウトレット（訳アリ品・中古未使用品）の監視
 
@@ -350,7 +351,8 @@ curl -i -X POST -H "Authorization: Bearer <トークン>" -H "Accept: applicatio
 | `targets` | XR / SE2 / アウトレット | 監視対象。`name` / `url` / `title_contains` / `type` |
 | `renotify_hours` | 6 | 在庫ありが続く間、何時間おきに再通知するか |
 | `health_alert_after_errors` | 6 | 何回連続で判定不能なら警告を出すか |
-| `health_alert_cooldown_hours` | 12 | 警告通知の最短間隔 |
+| `outage_alert_minutes` | 10 | 何分続けて見られなかったら知らせるか（直って 6 時間以内は 60 分） |
+| `outage_back_minutes` | 5 | 直ったあと何分続けて読めたら「また開けます」を送るか |
 | `mac_fallback_notification` | true | ntfy 失敗時に Mac 通知へ切り替えるか |
 | `healthcheck_url` | 空 | 死活監視への ping 先。環境変数 `HEALTHCHECK_URL` が優先。未設定なら送らない |
 | `ci_stall_alert_after_hours` | 6 | GitHub 側が何時間止まったら警告するか（Mac 実行時のみ） |

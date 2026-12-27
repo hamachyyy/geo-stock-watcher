@@ -619,7 +619,10 @@ def check_all(cfg, state, force_notify=False):
                             "HTTP 403（%s）。%d 分ずつ休んで、解けたら知らせます。その間は在庫を見られません。"
                             % (e, BLOCK_REST_MINUTES), priority="high", tags="no_entry")
             break
-    if not blocked and state.get("blocked_at"):
+    # 403 が解けても、サイトが落ちていて（5xx など）1 つも読めない回は「またアクセスできます」と言わない
+    readable = any(state.get("targets", {}).get(t.get("url", ""), {}).get("consecutive_errors", 0) == 0
+                   for t in targets)
+    if not blocked and readable and state.get("blocked_at"):
         log("アクセスできるようになりました（%s から止められていた）" % state["blocked_at"])
         record_history({"event": "unblocked", "since": state["blocked_at"]})
         notify_ntfy(cfg, "ゲオモバイルにまたアクセスできます",
@@ -628,7 +631,8 @@ def check_all(cfg, state, force_notify=False):
         state.pop("blocked_at", None)
         state.pop("blocked_until", None)
 
-    _maybe_health_alert(cfg, state, err_threshold, health_cooldown)
+    if not blocked:  # 403 の回は読めていないので、落ちた・戻ったの判定をしない（403 は上で知らせる）
+        _maybe_health_alert(cfg, state, err_threshold, health_cooldown)
 
     # 1 つでも正常に取れていれば「監視プロセスは生きている」とみなす。
     # 個別ページの不調は _maybe_health_alert の担当なので、ここでは分ける。
@@ -739,27 +743,85 @@ def _maybe_ci_stall_alert(cfg, state, max_idle_hours, cooldown_hours):
 
 
 def _maybe_health_alert(cfg, state, threshold, cooldown_hours):
-    broken = [e for e in state.get("targets", {}).values()
-              if e.get("consecutive_errors", 0) >= threshold]
-    if not broken:
-        return
-    last = parse_iso(state.get("last_health_alert"))
-    if last is not None and (now() - last) < timedelta(hours=cooldown_hours):
-        return
-    names = "、".join(e.get("name", "?") for e in broken)
-    # どこで・何回・何が起きているかを本文に出す。ログを見に行かなくても
-    # 通知だけで「サイト側の障害か・こちらの不具合か」の見当がつくようにするため。
-    detail = "\n".join(
-        "%s: %s が%d回連続"
-        % (e.get("name", "?"), e.get("last_error") or "エラー",
-           e.get("consecutive_errors", 0))
-        for e in broken)
-    notify_ntfy(cfg, "監視が止まっている可能性",
-                "%s\n\nサイト構造の変更かネットワーク障害の可能性があります。" % detail,
-                priority="high", tags="warning")
-    state["last_health_alert"] = iso(now())
-    record_history({"event": "health_alert", "name": names,
-                    "consecutive_errors": threshold})
+    """見られなくなったときに 1 通、また見られるようになったときに 1 通だけ知らせる。
+
+    以前は 12 時間おきに「監視が止まっている可能性」を送り続け、サイト側が落ちているだけの
+    間も同じ知らせが繰り返し届いていた（2026-12-28 変更）。見張りをやめた対象は数えない。
+    短い途切れでは鳴らさない: 連続 threshold 回かつ outage_alert_minutes 分つづいたら知らせ、
+    直ったあと outage_back_minutes 分つづけて読めたら「また開けます」を送る。
+    直ってから 6 時間以内にまた落ちたときは、60 分つづくまで待つ（行き来で鳴り続けないように）。
+    """
+    now_dt = now()
+    down_min = float(cfg.get("outage_alert_minutes", 10))
+    back_min = float(cfg.get("outage_back_minutes", 5))
+    first_run = "outages" not in state
+    outages = state.setdefault("outages", {})
+    last_back = parse_iso(state.get("outage_back_at"))
+    if last_back is not None and (now_dt - last_back) < timedelta(hours=6):
+        down_min = max(down_min, 60.0)
+
+    urls = [t.get("url", "").split("#")[0] for t in cfg.get("targets", [])]
+    for gone in [u for u in outages if u not in urls]:
+        outages.pop(gone)  # 見張りをやめた対象
+
+    downs, backs = [], []
+    for u in urls:
+        entries = [e for k, e in state.get("targets", {}).items() if k.split("#")[0] == u]
+        worst = max(entries, key=lambda e: e.get("consecutive_errors", 0), default=None)
+        errs = worst.get("consecutive_errors", 0) if worst else 0
+        o = outages.get(u)
+        if errs == 0:
+            if o is None:
+                continue
+            if not o.get("alerted_at"):
+                outages.pop(u)  # 知らせるほど続かなかった
+                continue
+            o.setdefault("ok_since", iso(now_dt))
+            if (now_dt - parse_iso(o["ok_since"])).total_seconds() >= back_min * 60:
+                backs.append(outages.pop(u))
+            continue
+        if o is None:
+            o = outages[u] = {"since": iso(now_dt)}
+            last_alert = parse_iso(worst.get("last_health_alert"))
+            if (first_run and errs >= threshold and last_alert is not None
+                    and (now_dt - last_alert) < timedelta(hours=cooldown_hours + 1)):
+                # 前の作りで知らせ済みの途切れ。もう一度は鳴らさず、直ったときだけ知らせる
+                o["alerted_at"] = worst["last_health_alert"]
+                o["since"] = (worst.get("since") if worst.get("status") == UNKNOWN
+                              else worst["last_health_alert"]) or o["since"]
+        o.pop("ok_since", None)
+        o["name"] = worst.get("name", "?")
+        o["error"] = worst.get("last_error") or "エラー"
+        if (not o.get("alerted_at") and errs >= threshold
+                and (now_dt - parse_iso(o["since"])).total_seconds() >= down_min * 60):
+            downs.append(o)
+
+    if downs:
+        detail = "\n".join("%s: %s（%s から）" % (o["name"], o["error"], o["since"][5:16]) for o in downs)
+        if any("判定不能" in o["error"] for o in downs):
+            title = "ゲオモバイルのページを読み取れません"
+            why = "ページの作りが変わったかもしれません。見張りの直しが要ります。"
+        elif all(re.match(r"HTTP 5\d\d", o["error"]) for o in downs):
+            title = "ゲオモバイルのサイトが開けません"
+            why = "サイト側のエラーです。見張りは動いています。"
+        else:
+            title = "ゲオモバイルを確認できません"
+            why = "サイトか回線の不調です。見張りは動いています。"
+        notify_ntfy(cfg, title, "%s\n%s直ったら知らせます。" % (detail, why),
+                    priority="high", tags="warning")
+        for o in downs:
+            o["alerted_at"] = iso(now_dt)
+        state["last_health_alert"] = iso(now_dt)
+        record_history({"event": "health_alert", "name": "、".join(o["name"] for o in downs),
+                        "consecutive_errors": threshold})
+    if backs:
+        notify_ntfy(cfg, "ゲオモバイルがまた開けます",
+                    "%s\n在庫の確認を続けます。" % "\n".join(
+                        "%s（%s から開けなかった）" % (o["name"], o["since"][5:16]) for o in backs),
+                    click_url="https://mvno.geo-mobile.jp/outlet/", priority="high", tags="white_check_mark")
+        state["outage_back_at"] = iso(now_dt)
+        record_history({"event": "health_back", "name": "、".join(o["name"] for o in backs),
+                        "since": min(o["since"] for o in backs)})
 
 
 # --------------------------------------------------------------------------- cli
